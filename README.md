@@ -15,27 +15,27 @@ One DGX Spark, driver 580.173, CUDA 13.0, 65,536-token context, prompt cache off
 `scripts/serve.sh` and its defaults. 600 generated tokens per request, two passes, tok/s counted after the first
 token. Measured 2026-12-04 on the v1.1 release binary.
 
-| Request | Plain | Checkpoint's MTP head | **DFlash2 (default)** |
-|---|---:|---:|---:|
-| Rust function, greedy | 31.3–33.7 | 69.7–74.6 | **91.8–94.5** |
-| Rust function, sampled | 32.2–32.8 | 58.8–67.9 | **66.7–77.8** |
-| 300-word essay, greedy | 33.7–33.8 | 63.7 | **69.9** |
-| 300-word essay, sampled | 33.5–33.6 | 56.3–56.9 | **63.0–68.0** |
+| Request | **This recipe (DFlash2)** | Same binary, drafts off |
+|---|---:|---:|
+| Rust function, greedy | **91.8–94.5** | 31.3–33.7 |
+| Rust function, sampled | **66.7–77.8** | 32.2–32.8 |
+| 300-word essay, greedy | **69.9** | 33.7–33.8 |
+| 300-word essay, sampled | **63.0–68.0** | 33.5–33.6 |
 
-"Sampled" is the model card's setting: temperature 1.0, top_p 0.95, top_k 20. Every column is one run of this
-repository's `scripts/bench.py` (two passes a row, seeds 1235/1236); the DFlash2 column no longer joins two runs, and
-the plain and MTP columns now come from the same script as it does. Sampled speed moves a lot with the seed, because
-the number of drafts accepted does: on the Rust prompt DFlash2 kept 2.6 to 3.0 tokens per round sampled and 3.5 to
-3.6 greedy.
+"Sampled" is the model card's setting: temperature 1.0, top_p 0.95, top_k 20. Each column is one run of this
+repository's `scripts/bench.py` (two passes a row, seeds 1235/1236). "Drafts off" is the same server started with
+`--no-drafts`; it is the baseline the drafted replies are checked against, not a mode this recipe offers. Sampled
+speed moves a lot with the seed, because the number of drafts accepted does: on the Rust prompt DFlash2 kept 2.6 to
+3.0 tokens per round sampled and 3.5 to 3.6 greedy.
 
-| | Plain | MTP head | DFlash2 |
-|---|---:|---:|---:|
-| Cold prefill, 2,324 prompt tokens | 4,539–4,622 tok/s | 4,512–4,559 | 4,416–4,462 |
-| Cold prefill, 15,274 prompt tokens | 4,539–4,564 tok/s | 4,509–4,514 | 4,502–4,542 |
-| First token, 2.3k / 15k prompt | 0.51–0.52 s / 3.36–3.37 s | 0.51–0.52 s / 3.39–3.40 s | 0.52–0.53 s / 3.37–3.40 s |
+| | This recipe (DFlash2) |
+|---|---:|
+| Cold prefill, 2,324 prompt tokens | 4,416–4,462 tok/s |
+| Cold prefill, 15,274 prompt tokens | 4,502–4,542 tok/s |
+| First token, 2.3k / 15k prompt | 0.52–0.53 s / 3.37–3.40 s |
 
-- Load takes 30 to 37 s. With the defaults the server holds 28.8 GiB (plain), 29.8 GiB (MTP head) or 30.3 GiB
-  (DFlash2) on the GPU after load, and up to 32.2 GiB after the benchmark's requests. GPU memory is the machine's
+- Load takes 30 to 37 s. With the defaults the server holds 30.3 GiB
+  on the GPU after load, and up to 32.2 GiB after the benchmark's requests. GPU memory is the machine's
   memory on a Spark: the memory available fell from 104 GB to 72–74 GB at load (71 GB at the end of a run), of which
   the process's own host pages are about 1 GiB. `scripts/serve.sh` refuses to load under 60 GB available, which
   leaves about 27 GB after load.
@@ -43,34 +43,35 @@ the number of drafts accepted does: on the Rust prompt DFlash2 kept 2.6 to 3.0 t
   card reports 3.0–5.8 under SGLang.
 - Raw rows are in [`results/`](results); v1.0's are in [`results/v1.0/`](results/v1.0).
 
-What the two settings `scripts/serve.sh` turns on buy, on the same v1.1 binary (cold prefill, tok/s, two passes;
-"off" is `TF_FLASHNEXT_CHUNK_SOLO=3072 TF_FLASHNEXT_PREFILL_MTP_LEAN=0`):
+What the setting `scripts/serve.sh` turns on buys, on the same v1.1 binary (cold prefill, tok/s, two passes; "off"
+is `TF_FLASHNEXT_CHUNK_SOLO=3072`):
 
-| | Plain off → on | MTP head off → on | DFlash2 off → on |
-|---|---:|---:|---:|
-| 2,324 prompt tokens | 4,483–4,666 → 4,539–4,622 | 4,259–4,507 → 4,512–4,559 | 4,394–4,581 → 4,416–4,462 |
-| 15,274 prompt tokens | 4,408–4,409 → 4,539–4,564 | 4,245–4,250 → 4,509–4,514 | 4,420–4,428 → 4,502–4,542 |
-| First token, 15k prompt | 3.47–3.48 s → 3.36–3.37 s | 3.60–3.61 s → 3.39–3.40 s | 3.46 s → 3.37–3.40 s |
-| GPU memory after load | 23.8 → 28.8 GiB | 24.7 → 29.8 GiB | 25.2 → 30.3 GiB |
+| | Off → on |
+|---|---:|
+| 2,324 prompt tokens | 4,394–4,581 → 4,416–4,462 |
+| 15,274 prompt tokens | 4,420–4,428 → 4,502–4,542 |
+| First token, 15k prompt | 3.46 s → 3.37–3.40 s |
+| GPU memory after load | 25.2 → 30.3 GiB |
 
-The settings pay on long prompts (+3% plain, +6% MTP head, +2% DFlash2 at 15k) and do nothing at 2.3k, where the two
-passes of one run differ by more than the settings do. They cost about 5 GiB.
+The setting pays on long prompts (+2% at 15k) and does nothing at 2.3k, where the two passes of one run differ by
+more than the setting does. It costs about 5 GiB.
 
 ### What was checked
 
-All of this ran on the v1.1 release binary, started with `scripts/serve.sh` and its defaults.
+All of this ran on the v1.1 release binary, started with `scripts/serve.sh` and its defaults, before the script
+lost its `--mtp` and `--plain` modes (see Changes).
 
-- **Drafted output equals plain output.** Greedy replies with DFlash2 (and with the MTP head) are token-for-token
-  identical to `--plain` on seven prompts: code, maths, factual, translation, essay, a 2.2k-token and a
+- **Drafted output equals plain output.** Greedy replies with DFlash2 are token-for-token identical to
+  `--no-drafts` on seven prompts: code, maths, factual, translation, essay, a 2.2k-token and a
   16.7k-token summarisation. The plain replies are also the ones v1.0 gave.
 - **Concurrent equals solo** (five streams) and **step-by-step equals free-running** decoding (48 of 48 steps on two
-  prompts), in all three modes.
+  prompts).
 - **Resumed equals fresh.** With `--prompt-cache-gib 2`, a second turn that reuses 2,204 of its 2,277 prompt tokens
-  from memory gives the reply a cache-less server gives, with DFlash2 and with the MTP head.
+  from memory gives the reply a cache-less server gives.
 - **The disk prompt cache** (`--prompt-cache-disk DIR`): a DFlash2 server wrote a conversation, was restarted and
-  read 2,273 of 2,277 tokens back from disk, with the fresh reply. A server in the other mode pointed at the same
-  directory does not reuse that state (0 tokens cached, same reply) and keeps its own store beside it; checked in both
-  directions.
+  read 2,273 of 2,277 tokens back from disk, with the fresh reply. A server drafting with the MTP head instead,
+  pointed at the same directory, does not reuse that state (0 tokens cached, same reply) and keeps its own store
+  beside it; checked in both directions.
 - **Against an independent implementation:** teacher-forced on outputs of Apple's `mlx-lm` running the 6-bit MLX
   conversion of the same model, the top token matches at 677 of 720 positions (94.0%) and is always inside the
   reference's top five. The two use different quantisations, so 100% is not expected.
@@ -106,21 +107,16 @@ curl http://127.0.0.1:8055/v1/chat/completions -H 'Content-Type: application/jso
 
 python3 scripts/bench.py          # the benchmark behind the table
 scripts/serve.sh stop
-scripts/serve.sh start            # DFlash2 (default)
-scripts/serve.sh start --mtp      # the checkpoint's own MTP head instead
-scripts/serve.sh start --plain    # no drafts
+scripts/serve.sh start
 ```
 
 `scripts/serve.sh` refuses to load when less than 60 GB of memory is available or the port is taken. `PORT`,
 `CONTEXT` and `MODELS` are environment overrides; extra `tensorfold-native serve` flags can follow `start`.
 `"draft": false` in a request turns drafting off for that request.
 
-`scripts/serve.sh` turns two engine settings on unless the environment already sets them:
-
-| Setting | Default here | To turn off | Effect |
-|---|---|---|---|
-| `TF_FLASHNEXT_CHUNK_SOLO` | `16384` | `TF_FLASHNEXT_CHUNK_SOLO=3072` | A prompt that arrives while no other stream is decoding is read in passes of 16,384 rows instead of 3,072. About 5 GiB more GPU memory. |
-| `TF_FLASHNEXT_PREFILL_MTP_LEAN` | `1`, with `--mtp` only | `TF_FLASHNEXT_PREFILL_MTP_LEAN=0` | The MTP head keeps only its caches while a prompt is read. It does nothing with the drafter or with `--plain`, where the head reads no prompt, so the script does not set it there. Drafts are the same: the benchmark accepted the same number with it on and off. |
+`scripts/serve.sh` turns one engine setting on unless the environment already sets it: `TF_FLASHNEXT_CHUNK_SOLO=16384`.
+A prompt that arrives while no other stream is decoding is read in passes of 16,384 rows instead of 3,072, for about
+5 GiB more GPU memory.
 
 For example `TF_FLASHNEXT_CHUNK_SOLO=3072 scripts/serve.sh start` starts as v1.0 did. A third switch,
 `TF_FLASHNEXT_ATTN_PAIRS=0`, turns off the paired attention of patch 7 (below); it is on in the engine itself.
@@ -171,8 +167,7 @@ four streams accepted 2.58. `TF_FLASHNEXT_TAP` switches it (6, the default, or 0
 ## Limits
 
 - With the 16,384-row passes the server admits fewer streams at once at a 65,536-token context: its start-up line
-  said 6 or 7 with DFlash2 (8 in v1.0), 8 with the MTP head and plain. `TF_FLASHNEXT_CHUNK_SOLO=3072` gives the
-  memory back.
+  said 6 or 7 (8 in v1.0). `TF_FLASHNEXT_CHUNK_SOLO=3072` gives the memory back.
 - In one earlier measurement with 16,384-row passes, the first 16.7k-token prompt after start took 3.99 s and the
   next ones 3.71 s. The release benchmark did not show it (its two passes are within 1%), so no warm-up was added.
 - The release binary ships without the grammar library: structured output and `tool_choice: "required"` answer
@@ -187,12 +182,17 @@ four streams accepted 2.58. `TF_FLASHNEXT_TAP` switches it (6, the default, or 0
 
 ## Changes
 
+- **DFlash2 only** (2026-12-04, scripts and README; the v1.1 binary is unchanged): the `--mtp` and `--plain` start
+  modes are gone, and with them the `TF_FLASHNEXT_PREFILL_MTP_LEAN` default, which only acted with `--mtp`. On this
+  Spark the checkpoint's MTP head decoded at 56–75 tok/s and the server without drafts at 31–34, against 63–95 with
+  DFlash2; prefill was within 5% across the three. The binary still drafts with the MTP head when no `--drafter` is
+  given and accepts `--no-drafts`, for anyone who runs it directly; the MTP rows remain in the repository's history.
 - **v1.1** (2026-12-04): faster prompt processing, same replies. Measured before → after on cold prompts of 2,208
   and 16,755 tokens, tok/s, on a development build of the same source with the engine's own pass size:
   - with DFlash2 the MTP head no longer reads the prompt: 4,300 → 4,600 at 2.2k, 4,140 → 4,400 at 16k;
   - a prompt chunk reaches the drafter's last window only: 4.045 s → 4.004 s at 16k with DFlash2;
   - dense prompt rows take attention in pairs: 4,480–4,640 → 4,600–4,780 at 2.2k, within noise at 16k;
-  - `scripts/serve.sh` turns on 16,384-row passes and, with `--mtp`, the lean head prefill (table above);
+  - `scripts/serve.sh` turns on 16,384-row passes (table above);
   - the prompt cache with the drafter on, in memory and on disk, is now checked; `scripts/build.sh` brings a v1.0
     build tree up to date.
 - **v1.0** (2026-12-04): the 35B shape, the MTP head and the DFlash2 drafter on TensorFold's Flash Next CUDA engine.
