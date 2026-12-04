@@ -1,7 +1,7 @@
 From b88488fc7d0cf024fd7104141f2ed2036373c24d Mon Sep 17 00:00:00 2001
 From: drowzeys <264866615+drowzeys@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 00:33:31 -0500
-Subject: [PATCH 4/4] flashnext cuda: --drafter runs a DFlash2 draft over the
+Subject: [PATCH 4/7] flashnext cuda: --drafter runs a DFlash2 draft over the
  target's taps
 
 Qwen's CUDA drafter becomes generic over its engine (DraftOf), and Flash Next

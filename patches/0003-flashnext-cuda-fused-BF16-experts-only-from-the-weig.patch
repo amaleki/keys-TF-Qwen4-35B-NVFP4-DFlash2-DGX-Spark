@@ -1,7 +1,7 @@
 From 9f2c5fd7920605cd562af775757bbb95320419b3 Mon Sep 17 00:00:00 2001
 From: drowzeys <264866615+drowzeys@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 23:27:11 -0500
-Subject: [PATCH 3/4] flashnext cuda: fused BF16 experts only from the weight
+Subject: [PATCH 3/7] flashnext cuda: fused BF16 experts only from the weight
  store, and their code test runs
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

@@ -4,8 +4,10 @@
 600-token decode on two prompts (a Rust function, a 300-word essay), greedy and the model card's sampling
 (temperature 1.0, top_p 0.95, top_k 20), two passes each, then cold prefill at roughly 2k and 16k prompt tokens
 (Python standard-library source files, summarised). tok/s is the server's own count after the first token.
-Start the server with scripts/serve.sh (prompt cache off) so the prefill passes are cold."""
-import json, sys, time, urllib.request, textwrap, argparse, inspect
+Start the server with scripts/serve.sh (prompt cache off) so the prefill passes are cold.
+BENCH_ONLY=prefill (or decode) in the environment runs that half alone."""
+import json, os, sys, time, urllib.request, textwrap, argparse, inspect
+ONLY = os.environ.get("BENCH_ONLY", "")
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8055"
 P = {"code": "Write a Rust function that parses a CSV line with quoted fields into a Vec<String>, with tests.",
      "essay": "Write a 300-word essay on why public libraries matter.",
@@ -37,8 +39,8 @@ def show(kind, name, sampling, p, r):
                       "tokens_per_round": round(sp.get("tokens_per_round", 0), 2), "accepted": sp.get("accepted"),
                       "drafted": sp.get("drafted")}), flush=True)
 chat("Say hi.", "greedy", 8, 0)  # the kernels' first launches
-for name in ("code", "essay"):
+for name in ("code", "essay") if ONLY != "prefill" else ():
     for sampling in ("greedy", "card"):
         for p in (1, 2): show("decode", name, sampling, p, chat(P[name], sampling, 600, 1234 + p))
-for name in ("summary2k", "long16k"):
+for name in ("summary2k", "long16k") if ONLY != "decode" else ():
     for p in (1, 2): show("prefill", name, "greedy", p, chat(f"[run {time.time_ns()}]\n" + P[name], "greedy", 16, 0))

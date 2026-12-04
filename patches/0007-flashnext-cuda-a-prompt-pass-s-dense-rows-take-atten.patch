@@ -1,0 +1,336 @@
+From 57863a95721ec9b97f2533a2b67ed653f48b1d65 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:33:51 -0500
+Subject: [PATCH 7/7] flashnext cuda: a prompt pass's dense rows take attention
+ two a program
+
+Before the indexer selects (the first 2,051 positions) every row reads the same
+keys in the same 32-key tiles, and the fused kernel's 16-row query tile held one
+row's eight heads beside eight rows of zeros. fn_attn_fused_pair puts the next
+row's heads there: a tile's keys and values are loaded once for two rows, the
+first row's sums leave out the second's own key, and a pair starts at an even
+position so both rows end in the same tile. Each row's sums are its lone
+program's. TF_FLASHNEXT_ATTN_PAIRS=0 runs every row alone.
+
+Qwen4-35B-A3B NVFP4 on a GB10, a cold 2,208-token prompt: 4,480-4,640 tokens a
+second to 4,600-4,780; a 16,755-token prompt is within noise (2,051 rows of it).
+Replies are unchanged token for token on cold prompts and on prompts resumed at
+even and odd positions, with the switch on and off.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/kernels/cuda/flashnext_attn.cu            | 22 +++++---
+ zig/kernels/cuda/flashnext_attn_pair.cuh      | 19 +++++++
+ .../families/flashnext/cuda_attn_pairs.zig    | 50 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_batch.zig     |  2 +-
+ zig/src/families/flashnext/cuda_glue.zig      | 16 +++++-
+ zig/src/families/flashnext/cuda_launch.zig    |  5 ++
+ zig/src/families/flashnext/cuda_prompt.zig    |  1 +
+ zig/src/platform/environment.zig              |  1 +
+ .../platform/environment_flashnext_test.zig   |  4 +-
+ 11 files changed, 110 insertions(+), 12 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_attn_pair.cuh
+ create mode 100644 zig/src/families/flashnext/cuda_attn_pairs.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 14b8752c..bd76803c 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -522,6 +522,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_EXPERIMENTAL` | tool, test | other |
+ | `TF_EXPLAIN` | release, tool, test | logs |
+ | `TF_FLASHNEXT_ATTN_LANES` | release, tool, test | other |
++| `TF_FLASHNEXT_ATTN_PAIRS` | release, tool, test | other |
+ | `TF_FLASHNEXT_BATCH_DRAWS` | release, tool, test | other |
+ | `TF_FLASHNEXT_BATCH_GDN_WIDE` | release, tool, test | other |
+ | `TF_FLASHNEXT_BATCH_HEADS` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index e3f18b6e..86ca021c 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -266,6 +266,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_SHARD_HEAD` | Exactly `0` or `1`; default off: each rank keeps its half of the output head |
+ | `TF_FLASHNEXT_FUSED_SPLIT` | Exactly `0` or `1`; default off. `1` runs CUDA split-K lane calls of 2,048 columns or more on the fused form, with the same bits; Metal and HIP refuse `1` |
+ | `TF_FLASHNEXT_ATTN_LANES` | Exactly `0` or `1`; default off |
++| `TF_FLASHNEXT_ATTN_PAIRS` | Exactly `0` or `1`; default on. CUDA prompt rows before the indexer selects take attention two a program; `0` runs each alone, the same bits |
+ | `TF_FLASHNEXT_WARM_AHEAD` | Exactly `0` or `1`; default off |
+ | `TF_FLASHNEXT_TABLE_WARM` | Exactly `0` or `1`; default off |
+ | `TF_FLASHNEXT_GATHER_EARLY` | Exactly `0` or `1`; default off. `1` gathers a shared pass's n-gram rows for every stream in one pool call, so the pass shares one distinct-row read and one set of parked readers; the rows, their order and every reply are the per-stream call's |
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 3d9f7bb7..e58d5e4e 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -241,13 +241,14 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
+ }
+ 
+ // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
+-template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
++// PAIR: rows R0 + 2x and the next (dense, the first at an even position) on one tile's 16 query rows; each row's sums.
++template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool PAIR = false>
+ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
+                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
+                                             float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                             const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
+                                             int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA,
+-                                            Pg pg = {}) {
++                                            Pg pg = {}, int R0 = 0) {
+     extern __shared__ __align__(16) unsigned char smem_raw[];
+     typedef __nv_bfloat16 Row[HD + 8];
+     Row* qs = reinterpret_cast<Row*>(smem_raw);                  // [QR] the row's query heads
+@@ -257,21 +258,24 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+     __shared__ float red_m[4][QR], red_l[4][QR];
+     __shared__ int key_ids[NB][TK];
+     __shared__ long long key_at[PAGED ? NB : 1][PAGED ? TK : 1];
+-    const int r = blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
++    const int r = R0 + (PAIR ? 2 : 1) * blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+     int n = POS0[0] + r + 1;
+     bool sparse = false;
+-    if (QSA) {
++    if (QSA && !PAIR) {
+         sparse = SPR[r] != 0;
+         if (sparse) n = NKR[r];
+     }
++    const int n_first = n;  // PAIR: the first row's keys; the tiles run to the second row's, one more
++    if constexpr (PAIR) n += 1;
+     // FUSE: one program a row takes every chunk in order and merges them as fn_attn_merge does (no partials)
+     const int c_end = FUSE ? (n + CH - 1) / CH : c + 1;
+     if (c * CH >= n) return;
+     int start = c * CH;
+     for (int e = threadIdx.x; e < QR * HD / 8; e += blockDim.x) {
+         const int i = e / (HD / 8), v = e % (HD / 8);
+-        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
++        if constexpr (PAIR) qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r + i / (QR / 2)) * H + hk * G + i % (QR / 2)) * HD + 8 * v, true);
++        else qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
+     }
+     // a tile's key ids, then its keys and values staged as two cp.async groups
+     auto load = [&](int t0, int buf) {
+@@ -354,7 +358,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+         for (int jt = 0; jt < JT; ++jt)
+ #pragma unroll
+             for (int e = 0; e < 4; ++e) {
+-                const bool valid = keys[warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] >= 0;
++                const int key = keys[warp * 8 * JT + jt * 8 + 2 * t + (e & 1)];
++                const bool valid = key >= 0 && (!PAIR || (e >> 1) == 1 || key < n_first);
+                 s[jt][e] = valid ? __fmul_rn(s[jt][e], SCALE) : -INFINITY;
+                 tile_m[e >> 1] = fmaxf(tile_m[e >> 1], s[jt][e]);
+             }
+@@ -453,8 +458,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+             const int i = g + 8 * h;
+-            if (i >= G) continue;
+-            const long long row = (static_cast<long long>(r) * H + hk * G + i) * HD;
++            if (!PAIR && i >= G) continue;
++            const long long row = PAIR ? (static_cast<long long>(r + h) * H + hk * G + g) * HD : (static_cast<long long>(r) * H + hk * G + i) * HD;
+ #pragma unroll
+             for (int q = 0; q < 8; ++q)
+ #pragma unroll
+@@ -582,3 +587,4 @@ extern "C" __global__ void __launch_bounds__(256)
+ }
+ 
+ #include "flashnext_attn_lanes.cuh"
++#include "flashnext_attn_pair.cuh"
+diff --git a/zig/kernels/cuda/flashnext_attn_pair.cuh b/zig/kernels/cuda/flashnext_attn_pair.cuh
+new file mode 100644
+index 00000000..26843a9a
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_attn_pair.cuh
+@@ -0,0 +1,19 @@
++// Flash Next prompt attention on pairs of dense rows: fn_attn_fused's sums, a tile's keys and values loaded once.
++
++// fn_attn_fused from row R0 of the pass's group (the rows around its pairs).
++extern "C" __global__ void __launch_bounds__(128) fn_attn_fused_from(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
++                                                                     const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
++                                                                     float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
++                                                                     const int* __restrict__ SPR, int H, int HK, int G, int CH,
++                                                                     float SCALE, int IDW, int QSA, int R0) {
++    attn_chunks<1, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, {}, R0);
++}
++
++// fn_attn_fused over pairs of dense rows from row R0 (an even position, eight query heads a KV head): each row's bits.
++extern "C" __global__ void __launch_bounds__(128) fn_attn_fused_pair(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
++                                                                     const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
++                                                                     float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
++                                                                     const int* __restrict__ SPR, int H, int HK, int G, int CH,
++                                                                     float SCALE, int IDW, int QSA, int R0) {
++    attn_chunks<1, true, true, false, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA, {}, R0);
++}
+diff --git a/zig/src/families/flashnext/cuda_attn_pairs.zig b/zig/src/families/flashnext/cuda_attn_pairs.zig
+new file mode 100644
+index 00000000..34bfcc1e
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_attn_pairs.zig
+@@ -0,0 +1,50 @@
++//! A prompt pass's dense rows two a program (fn_attn_fused_pair): a tile's keys and values loaded once, the same bits.
++const std = @import("std");
++const wt = @import("cuda_prompt_wt.zig");
++const Heads = @import("cuda_heads.zig").Heads;
++const Pg = @import("cuda_glue.zig").Pg;
++
++var setting: ?bool = null;
++
++/// On by default (the same bits either way); TF_FLASHNEXT_ATTN_PAIRS=0: every prompt row its own program.
++pub fn on() bool {
++    // the startup check refused every malformed value already, so a plain default stands here
++    if (setting == null) setting = @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_PAIRS", true) catch true;
++    return setting.?;
++}
++
++/// Rows [from, from + n) of a group: its pairs.
++pub const Span = struct { from: usize, n: usize };
++
++/// The pairs of `rows` rows from position `first`: the rows before the indexer selects, from an even position.
++pub fn span(first: usize, rows: usize) Span {
++    // a pair's rows end in the same 32-key tile: the first holds an odd count of keys, the second one more
++    const dense = @min(rows, wt.dense_keys -| first);
++    const from = @min(first & 1, dense);
++    return .{ .from = from, .n = (dense - from) & ~@as(usize, 1) };
++}
++
++/// tri.attnFused over `rows` rows from position `first`: the pairs on their kernel, the rows around them as before.
++pub fn fused(tri: anytype, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, first: usize, rows: usize, h: Heads, pg: Pg) !void {
++    if (comptime !@hasDecl(@TypeOf(tri), "attnFusedFrom")) return tri.attnFused(q, kc, vc, pos, out, ids, nk, sparse, rows, h, pg);
++    const sp = span(first, rows);
++    // the pair kernel's tile holds two rows of eight query heads a KV head, on contiguous caches
++    if (sp.n == 0 or pg.pt != 0 or h.q != 8 * h.kv or !on()) return tri.attnFused(q, kc, vc, pos, out, ids, nk, sparse, rows, h, pg);
++    if (sp.from > 0) try tri.attnFusedFrom(q, kc, vc, pos, out, ids, nk, sparse, h, 0, sp.from, false);
++    try tri.attnFusedFrom(q, kc, vc, pos, out, ids, nk, sparse, h, sp.from, sp.n / 2, true);
++    const done = sp.from + sp.n;
++    if (done < rows) try tri.attnFusedFrom(q, kc, vc, pos, out, ids, nk, sparse, h, done, rows - done, false);
++}
++
++test "pairs: dense rows from an even position, two by two; the rest and every selected row alone" {
++    const t = std.testing;
++    try t.expectEqual(Span{ .from = 0, .n = 1024 }, span(0, 1024));
++    try t.expectEqual(Span{ .from = 0, .n = 2 }, span(2048, 1024)); // positions 2048 and 2049; 2050 is left alone
++    try t.expectEqual(Span{ .from = 1, .n = 2 }, span(2047, 1024));
++    try t.expectEqual(Span{ .from = 1, .n = 0 }, span(2049, 1024));
++    try t.expectEqual(Span{ .from = 0, .n = 0 }, span(2051, 1024));
++    try t.expectEqual(Span{ .from = 0, .n = 0 }, span(4096, 1024));
++    try t.expectEqual(Span{ .from = 1, .n = 298 }, span(7, 300));
++    try t.expectEqual(Span{ .from = 0, .n = 0 }, span(6, 1));
++    try t.expectEqual(Span{ .from = 1, .n = 0 }, span(7, 1));
++}
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 7b0ff5e6..055b0a87 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -431,7 +431,7 @@ pub fn Pass(comptime Tri: type) type {
+                         try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
+                     }
+                 }
+-                if (fused) try self.tri.attnFused(at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, gm, h, pg);
++                if (fused) try @import("cuda_attn_pairs.zig").fused(self.tri, at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, self.pos0 + g0, gm, h, pg);
+             }
+         }
+ 
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 4a63e161..41162ddf 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -66,6 +66,8 @@ const Fns = struct {
+     chunks_ahead: cuda.Function,
+     chunks_one: cuda.Function,
+     fused: cuda.Function,
++    fused_from: cuda.Function,
++    fused_pair: cuda.Function,
+     merge: cuda.Function,
+     /// The cache entries through a page table (TF_FLASHNEXT_KV_PAGES).
+     prep_paged: cuda.Function,
+@@ -163,6 +165,8 @@ pub const Glue = struct {
+             .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead"),
+             .chunks_one = try g.attn.function("fn_attn_chunks_one"),
+             .fused = try g.attn.function("fn_attn_fused"),
++            .fused_from = try g.attn.function("fn_attn_fused_from"),
++            .fused_pair = try g.attn.function("fn_attn_fused_pair"),
+             .merge = try g.attn.function("fn_attn_merge"),
+             .prep_paged = try g.attn.function("fn_attn_prep_paged"),
+             .prep_media_paged = try g.attn.function("fn_attn_prep_media_paged"),
+@@ -181,7 +185,7 @@ pub const Glue = struct {
+         try g.f.chunks.allowDynamicShared(chunkSmem(1));
+         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
+         try g.f.chunks_one.allowDynamicShared(oneSmem());
+-        try g.f.fused.allowDynamicShared(oneSmem());
++        for ([_]cuda.Function{ g.f.fused, g.f.fused_from, g.f.fused_pair }) |f| try f.allowDynamicShared(oneSmem());
+         try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
+         try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
+         try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
+@@ -284,6 +288,16 @@ pub const Glue = struct {
+         try go(if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+     }
+ 
++    /// attnFused from row `r0` of the pass's group: `n` programs, a row each or (`pair`) two dense rows each.
++    pub fn attnFusedFrom(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, h: Heads, r0: usize, n: usize, pair: bool) !void {
++        var a: cuda.Args = .{};
++        ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
++        ints(&a, &.{ h.q, h.kv, h.q / h.kv, 512 });
++        a.add(@as(f32, 0.0625));
++        ints(&a, &.{ wt.index_idw, 1, r0 });
++        try go(if (pair) g.f.fused_pair else g.f.fused_from, s, .{ n, h.kv, 1 }, 128, oneSmem(), &a);
++    }
++
+     pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
+         var a: cuda.Args = .{};
+         ptrs(&a, &.{ po, pm, pl, pos, out, nk, sparse });
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index a621c6cc..94e82585 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -333,6 +333,11 @@ pub const Tri = struct {
+         return g.attnFused(t.s, q, kc, vc, pos, out, ids, nk, sparse, rows, h, pg);
+     }
+ 
++    pub fn attnFusedFrom(t: Tri, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, h: Heads, r0: usize, n: usize, pair: bool) !void {
++        const g = t.glue("_chunks") orelse return error.NoGlue;
++        return g.attnFusedFrom(t.s, q, kc, vc, pos, out, ids, nk, sparse, h, r0, n, pair);
++    }
++
+     /// Whether every launch that reads or writes the caches is ours, so a stream's caches may be paged.
+     pub fn pagesOwned(t: Tri) bool {
+         return t.glue("_attn_prep") != null and t.glue("_pool") != null and t.glue("_scores") != null and t.glue("_chunks") != null;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 1cfeecf7..f5b59b0b 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -594,4 +594,5 @@ test {
+     _ = @import("cuda_sequence_completion_test.zig");
+     _ = chunks;
+     _ = sizes;
++    _ = @import("cuda_attn_pairs.zig");
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b40ab3b0..7596e639 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -296,6 +296,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_ATTN_PAIRS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_WARM_AHEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index b2464646..f9c56e42 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 56 settings: 34 switches, 14 integers, 3 reals, 5 structured" {
++test "Flash Next strict env: the table holds all 57 settings: 35 switches, 14 integers, 3 reals, 5 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 34, 14, 3, 5 }, counts);
++    try t.expectEqual([4]usize{ 35, 14, 3, 5 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+-- 
+2.43.0
+

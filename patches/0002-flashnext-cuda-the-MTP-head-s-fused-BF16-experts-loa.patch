@@ -1,7 +1,7 @@
 From 4c8305e2b2a0f074d3fed9dedf225c7525384d79 Mon Sep 17 00:00:00 2001
 From: drowzeys <264866615+drowzeys@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 22:57:04 -0500
-Subject: [PATCH 2/4] flashnext cuda: the MTP head's fused BF16 experts load as
+Subject: [PATCH 2/7] flashnext cuda: the MTP head's fused BF16 experts load as
  block FP8
 
 A checkpoint whose MTP layer stores experts.gate_up_proj and experts.down_proj

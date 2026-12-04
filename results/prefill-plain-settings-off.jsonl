@@ -1,0 +1,4 @@
+{"kind": "prefill", "prompt": "summary2k", "sampling": "greedy", "pass": 1, "prompt_tokens": 2324, "completion_tokens": 16, "prefill_tok_s": 4483.1, "ttft_s": 0.521, "decode_tok_s": 32.66, "tokens_per_round": 1.07, "accepted": 0, "drafted": 0}
+{"kind": "prefill", "prompt": "summary2k", "sampling": "greedy", "pass": 2, "prompt_tokens": 2324, "completion_tokens": 16, "prefill_tok_s": 4666.1, "ttft_s": 0.501, "decode_tok_s": 32.64, "tokens_per_round": 1.07, "accepted": 0, "drafted": 0}
+{"kind": "prefill", "prompt": "long16k", "sampling": "greedy", "pass": 1, "prompt_tokens": 15274, "completion_tokens": 16, "prefill_tok_s": 4408.4, "ttft_s": 3.473, "decode_tok_s": 32.45, "tokens_per_round": 1.07, "accepted": 0, "drafted": 0}
+{"kind": "prefill", "prompt": "long16k", "sampling": "greedy", "pass": 2, "prompt_tokens": 15274, "completion_tokens": 16, "prefill_tok_s": 4408.6, "ttft_s": 3.476, "decode_tok_s": 32.33, "tokens_per_round": 1.07, "accepted": 0, "drafted": 0}

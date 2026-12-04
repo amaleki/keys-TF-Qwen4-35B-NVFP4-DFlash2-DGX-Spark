@@ -1,0 +1,35 @@
+Gates on the v1.1 release binary (SHA-256 de4cee42c0211b48e4954ad4353e4fa15500d2a5d0b32b1f34260cb309d963b0),
+started with scripts/serve.sh and its defaults, 2026-12-04. One server at a time on one DGX Spark.
+
+mode     drafted == v1.0 plain (7 prompts)   stepped == free-running        concurrent == solo (5 streams)
+plain    7/7 equal                           48/48 code, 48/48 summary2k    5/5 equal
+mtp      7/7 equal                           48/48 code, 48/48 summary2k    5/5 equal
+dflash2  7/7 equal                           48/48 code, 48/48 summary2k    5/5 equal
+
+Prompts: code, maths, factual, translation, essay (36-50 prompt tokens, up to 700 generated), a 2,208-token and a
+16,755-token summarisation. "Equal" compares the SHA-256 of the generated token ids, greedy.
+
+Reference comparison (plain, drafts off): teacher-forced top-1 agreement with mlx-lm on the 6-bit MLX conversion
+677/720 = 94.0%, ours inside the reference's top five at every position.
+
+Resumed == fresh (second turn of a two-turn conversation over the 2,208-token prompt, 200 tokens, greedy):
+  no cache, plain / mtp / dflash2       cached 0     reply sha 48b1375cf2e28442
+  --prompt-cache-gib 2, dflash2         cached 2204  reply sha 48b1375cf2e28442
+  --prompt-cache-gib 2, mtp             cached 2204  reply sha 48b1375cf2e28442
+
+Disk prompt cache (--prompt-cache-gib 2 --prompt-cache-disk DIR, the second turn sent as the first request):
+  dflash2 writes DIR-A                  cached 2204 (memory)   reply sha 48b1375cf2e28442
+  dflash2 restarted on DIR-A            cached 2273 (disk)     reply sha 48b1375cf2e28442   2.60 tokens/round
+  mtp on DIR-A                          cached 0               reply sha 48b1375cf2e28442   2.35 tokens/round
+  mtp writes DIR-B                      cached 2204 (memory)   reply sha 48b1375cf2e28442   2.35 tokens/round
+  dflash2 on DIR-B                      cached 0               reply sha 48b1375cf2e28442   2.94 tokens/round
+  mtp restarted on DIR-B                cached 2273 (disk)     reply sha 48b1375cf2e28442   2.35 tokens/round
+Each mode keeps its own store under DIR and does not read the other's.
+
+TF_FLASHNEXT_PREFILL_MTP_LEAN 1 against 0 (mtp, decode half of scripts/bench.py): accepted and drafted counts equal
+on all eight rows.
+
+GPU memory of the server process after load / at the end of its run, MiB:
+  defaults on    plain 29507 / 29753   mtp 30481 / 32412   dflash2 30994 / 32932
+  settings off   plain 24326 / 24387   mtp 25300 / 25565   dflash2 25843 / 26100
+Host memory available: 104-105 GB before load, 72-74 GB after load with the defaults (78-80 GB with them off).

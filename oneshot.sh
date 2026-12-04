@@ -8,9 +8,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO=drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark
-TAG=v1.0
-BUNDLE=tf-qwen4-35b-a3b-dgx-spark-linux-aarch64-v1.0.tar.gz
-BUNDLE_SHA256=1a13b94c660580882ad1bbce8398350305fdddc3f5745b1b8606be751654ba7e
+TAG=v1.1
+BUNDLE=tf-qwen4-35b-a3b-dgx-spark-linux-aarch64-v1.1.tar.gz
+BUNDLE_SHA256=1bb41f5459b6e4340d7f89dc3e1ccdc3c8a12b17f17b5b317573955bce291712
 BUILD=0; START=1; MODELS="${MODELS:-$HERE/models}"
 while [ $# -gt 0 ]; do case "$1" in
   --build) BUILD=1 ;; --no-start) START=0 ;; --models) MODELS="$2"; shift ;;

@@ -3,6 +3,9 @@
 #   scripts/serve.sh start [--mtp | --plain] [extra tensorfold-native serve flags]
 #   scripts/serve.sh stop
 # Defaults: DFlash2 drafter, 65,536-token context, port 8055, prompt cache off (the configuration that was measured).
+# Two engine settings are on unless the caller's environment already sets them:
+#   TF_FLASHNEXT_CHUNK_SOLO=16384       a lone prompt in passes of 16,384 rows (3072 restores the engine's default)
+#   TF_FLASHNEXT_PREFILL_MTP_LEAN=1     with --mtp only: the draft head keeps its caches alone during a prompt (0: off)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 MODELS="${MODELS:-$HERE/models}"
@@ -30,6 +33,9 @@ avail=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
 if ss -ltn | grep -q ":$PORT "; then echo "port $PORT is in use"; exit 1; fi
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then echo "already running"; exit 1; fi
 ARGS=(serve "$MODELS/serve" --port "$PORT" --context "$CONTEXT" --prompt-cache-gib 0)
+export TF_FLASHNEXT_CHUNK_SOLO="${TF_FLASHNEXT_CHUNK_SOLO-16384}"
+# the draft head reads prompts only when it drafts: the setting does nothing with the drafter or with --plain
+[ "$MODE" = mtp ] && export TF_FLASHNEXT_PREFILL_MTP_LEAN="${TF_FLASHNEXT_PREFILL_MTP_LEAN-1}"
 case "$MODE" in
   dflash2) ARGS+=(--drafter "$MODELS/Qwen4-35B-A3B-Dflash2") ;;
   plain)   ARGS+=(--no-drafts) ;;
