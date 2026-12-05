@@ -15,7 +15,7 @@ if [ ! -d "$WORK/TensorFold/.git" ]; then
   git clone https://github.com/ashhart/TensorFold.git "$WORK/TensorFold"
 fi
 cd "$WORK/TensorFold"
-# apply the patches the tree does not hold yet: none on a fresh clone, the first four on a v1.0 build tree, all on a current one
+# apply the patches the tree does not hold yet: none on a fresh clone, the first four on a v1.0 build tree, the first seven on a v1.1 build tree, all on a current one
 PATCHES=("$HERE"/patches/*.patch)
 git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q origin
 if git merge-base --is-ancestor "$BASE" HEAD 2>/dev/null; then HAVE=$(git rev-list --count "$BASE..HEAD"); else HAVE=-1; fi

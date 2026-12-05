@@ -1,0 +1,34 @@
+From d8e106b35b5bc587d0b18cfe86508e6206b54a68 Mon Sep 17 00:00:00 2001
+From: drowzeys <264866615+drowzeys@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:04:08 -0500
+Subject: [PATCH 9/9] flashnext cuda: a looped serve's kept states on disk are
+ keyed by its bundle and depth
+
+A state written at another loop depth, with another adapter or without the loop
+holds other caches: the disk tier's facts carry the loop's number (the bundle's
+bytes, depth and settings), so such a state is never found. Depth 1 keeps the
+checkpoint's own key.
+---
+ zig/src/families/flashnext/cuda_disk.zig | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 6c26ed30..83e34fc2 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -101,7 +101,11 @@ pub fn View(comptime F: type) type {
+ 
+         /// What else the states depend on: whether the MTP head's rows are in them (2: unfilled, a drafter outside).
+         pub fn facts(c: *const Target) [1]u64 {
+-            return .{if (c.head == null) 0 else if (@import("cuda_batch_taps.zig").on()) 2 else 1};
++            const head: u64 = if (c.head == null) 0 else if (@import("cuda_batch_taps.zig").on()) 2 else 1;
++            // a looped serve's states hold its further passes' caches: the bundle, depth and settings key them
++            // (depth 1 keeps the checkpoint's own states and key)
++            const loop: u64 = if (c.engine.loop) |l| (if (l.depth > 1) l.id << 2 else 0) else 0;
++            return .{head | loop};
+         }
+ 
+         /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).
+-- 
+2.43.0
+
