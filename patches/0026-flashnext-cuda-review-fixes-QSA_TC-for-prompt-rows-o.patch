@@ -1,0 +1,203 @@
+From 65aa648566123b2367aee577e2d5cdccad4a7fb4 Mon Sep 17 00:00:00 2001
+From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:09:17 -0800
+Subject: [PATCH 26/26] flashnext cuda: review fixes: QSA_TC for prompt rows
+ only, plain rounds in one group without the MXFP8 head, PROMPT_MX128 out of
+ an unchanged key
+
+TF_FLASHNEXT_QSA_TC (patch 0017): every unpaged call took the tensor-core scores, a lone stream's decode and verify
+rows among them, while a shared round's rows (fn_qsa_scores_lanes) kept the exact kernel. Past 2,051 tokens a stream's
+top-512 blocks then depended on whether another stream shared its round. The tensor-core kernel now scores prompt rows
+only (qsaScoresPrompt, asked for under hooks.prompt); decode and verify rows have the exact kernels' bits alone or
+shared, and a one-row pass no longer launches a 16-row tile. A prompt read again as a prompt (a resumed conversation's
+earlier reply) is still scored by the tensor-core kernel where its first reading as decode rows was not.
+
+Plain rounds (patch 0023): undrafted greedy and sampled streams were put in rounds of their own even with no MXFP8
+copy of the head loaded, two forward passes where there was one. They split only when the engine holds the copy, as
+the drafted windows do (patch 0024).
+
+The kept-state key (patch 0013): TF_FLASHNEXT_PROMPT_MX128 went into the key on every run, so entries written before
+this series missed with no switch set. It now counts only where a prompt pass can take the relaxed tile: the value is
+not 0, and an MXFP8 projection that wide is held or TF_FLASHNEXT_PROMPT_SHARED_MX is set. Entries written by patches
+0013 to 0025 on a checkpoint with no such projection miss once.
+
+Built and run on a DGX Spark (GB10) against the build without this patch: four undrafted streams, two greedy and two
+sampled, with no switch set go from 66 to 106 tok/s together, each equal to its run alone; an entry written under
+TF_FLASHNEXT_PROMPT_MX128=0 is read back with the switch unset (11,676 of 11,681 prompt tokens), where the build
+before missed. A 4,911-token prompt alone against beside three streams decoded the same tokens with the recommended
+switches before this patch too, so that run does not show the first fix; it and the series' other runs stay equal.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AjVGG7QAtgody43fa3tjQv
+---
+ zig/src/families/flashnext/cuda_batch.zig       | 10 +++++++++-
+ zig/src/families/flashnext/cuda_disk.zig        |  4 +++-
+ zig/src/families/flashnext/cuda_glue.zig        | 17 ++++++++++++++---
+ zig/src/families/flashnext/cuda_lanes.zig       |  6 ++++--
+ zig/src/families/flashnext/cuda_launch.zig      |  6 ++++++
+ zig/src/families/flashnext/cuda_projection.zig  |  8 ++++++++
+ .../families/flashnext/cuda_prompt_knobs.zig    |  4 +++-
+ 7 files changed, 47 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 27b6bbda4..f82f75627 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -424,7 +424,15 @@ pub fn Pass(comptime Tri: type) type {
+                     const iq = at.iq + r0 * index_heads * index_dim * 2;
+                     const sel = r0 - g0; // this block's rows in the selection buffers
+                     // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
+-                    if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
++                    if (ends / ratio > top) {
++                        const blocks = @min(nb, cdiv(ends, ratio));
++                        // TF_FLASHNEXT_QSA_TC is for prompt rows only: a decode or verify row keeps the bits a shared round gives it
++                        if (comptime !@hasDecl(@TypeOf(self.tri), "qsaScoresPrompt")) {
++                            try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
++                        } else if (self.hooks.prompt) {
++                            try self.tri.qsaScoresPrompt(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
++                        } else try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
++                    }
+                     var a: cuda.Args = .{};
+                     a.add(self.seq.scores);
+                     a.add(pos);
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 8f6e4a998..4594fb6ec 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -127,7 +127,9 @@ pub fn policyOf(c: anytype) [13]u64 {
+     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
+     if (k.expert_tile) |x| if (x.fp4 != .off) grids.update(&.{ 'f', 'p', '4', @intFromEnum(x.fp4) }); // TF_FLASHNEXT_PROMPT_FP4_TC; off: unchanged
+     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+-    grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
++    // TF_FLASHNEXT_PROMPT_MX128: the relaxed prompt tile, counted where a pass can take it (an MXFP8 projection that wide
++    // is held, or the shared expert's under TF_FLASHNEXT_PROMPT_SHARED_MX); elsewhere, and at 0, the key stays as it was
++    if (f.mx_min_n != 0 and (f.shared_mx or @import("cuda_projection.zig").mxWidest() >= f.mx_min_n)) grids.update(std.mem.asBytes(&f.mx_min_n));
+     if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
+     if (f.moe_b16) grids.update("moe_b16"); // TF_FLASHNEXT_MOE_B16; off leaves the key as it was
+     const proj = @import("cuda_projection.zig"); // TF_FLASHNEXT_DENSE_MXFP8 (1 or all); off leaves the key as it was
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 63c11f73c..c66e6c2c8 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -113,7 +113,8 @@ fn mixedFromEnv() u32 {
+ pub const Glue = struct {
+     /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
+     mixed: u32 = 0,
+-    /// TF_FLASHNEXT_QSA_TC=1: prompt passes score the indexer on bf16 tensor cores (opt-in, changes the top-512 near-ties).
++    /// TF_FLASHNEXT_QSA_TC=1: prompt passes score the indexer on bf16 tensor cores (qsaScoresPrompt; opt-in, changes the
++    /// top-512 near-ties). Decode and verify rows keep the exact kernels, alone or in a shared round.
+     qsa_tc: bool = false,
+     hc: cuda.Module,
+     attn: cuda.Module,
+@@ -334,8 +335,6 @@ pub const Glue = struct {
+             // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
+             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+             if (pg.pt != 0) a.add(pg);
+-            // TF_FLASHNEXT_QSA_TC: the bf16 tensor-core scores (not the same bits), 16 rows a CTA; pages keep the exact kernel
+-            if (g.qsa_tc and pg.pt == 0) return go(g.f.scores_tc, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 256, 0, &a);
+             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
+             return go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
+         }
+@@ -344,6 +343,18 @@ pub const Glue = struct {
+         try go(g.f.scores, s, .{ rows, cdiv(blocks, 64), 1 }, 256, 0, &a);
+     }
+ 
++    /// qsaScores for a prompt pass's rows. Under TF_FLASHNEXT_QSA_TC the bf16 tensor-core scores (fn_qsa_scores_tc: not the
++    /// same bits), 16 rows a CTA; pages and other head counts keep qsaScores. Only prompt rows come here: a decode or verify
++    /// row is scored by qsaScores alone and by fn_qsa_scores_lanes in a shared round, the same bits, so the blocks it reads
++    /// do not depend on the streams beside it.
++    pub fn qsaScoresPrompt(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
++        if (!g.qsa_tc or pg.pt != 0 or wt.index_dim != 128 or wt.index_heads != 4) return g.qsaScores(s, iq, pooled, pos, sc, nb, rows, blocks, pg);
++        var a: cuda.Args = .{};
++        ptrs(&a, &.{ iq, pooled, pos, sc });
++        ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
++        try go(g.f.scores_tc, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 256, 0, &a);
++    }
++
+     // ---- a shared round's lanes in one launch (flashnext_attn_lanes.cuh): lp [lane][4] addresses, li the ints
+ 
+     /// attnPrep over the round's `rows` rows, each into its lane's caches at its lane's positions.
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index e4a4d6b78..616c44775 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -502,14 +502,16 @@ pub fn Namespace(comptime Tri: type) type {
+                     try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+                 }
+             } else for ([_]u8{ 0, @import("cuda_batch_state.zig").head_sampled }) |head_k| {
+-                // sampled whole rows take their own rounds (the head's MXFP8 copy may score them); the rest keep the exact head
++                // with the head's MXFP8 copy loaded, sampled whole rows take their own rounds (it scores them); the rest keep
++                // the exact head. Without it every row has the exact head: one group, the rounds there were before the copy.
++                const apart = self.engine.head_mx != null;
+                 var gs: [round_streams]*prompt.Seq = undefined;
+                 var gi: [round_streams]u32 = undefined;
+                 var n: usize = 0;
+                 self.engine.round_head_k = head_k;
+                 defer self.engine.round_head_k = 0;
+                 for (seqs[0..plain], ids[0..plain], at_window[0..plain], 0..) |q, id, wi, i| {
+-                    const whole = @import("cuda_lanes_verify.zig").headK(windows[wi]) == @import("cuda_batch_state.zig").head_sampled;
++                    const whole = apart and @import("cuda_lanes_verify.zig").headK(windows[wi]) == @import("cuda_batch_state.zig").head_sampled;
+                     if (whole == (head_k != 0)) {
+                         gs[n] = q;
+                         gi[n] = id;
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 41e57f6c6..0c95d4cc1 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -258,6 +258,12 @@ pub const Tri = struct {
+         }, &.{ ci("DI", 128), ci("HALF", 32), ci("RATIO", 4), ci("MODE", 0), ci("S1", 11), ci("S2", 10) });
+     }
+ 
++    /// qsaScores for a prompt pass's rows: the native glue's tensor-core scores under TF_FLASHNEXT_QSA_TC, else qsaScores.
++    pub fn qsaScoresPrompt(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
++        if (t.glue("_scores")) |g| return g.qsaScoresPrompt(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg);
++        return t.qsaScores(iq, pooled, pos, sc, nb, rows, blocks, pg);
++    }
++
+     /// attention._scores: rows' complete blocks scored; `nb` is the row stride (a multiple of 16), `blocks` the grid.
+     pub fn qsaScores(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
+         if (t.glue("_scores")) |g| return g.qsaScores(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg);
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index 7e41ed7b9..bbc5eaa6e 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -120,6 +120,13 @@ pub fn denseAs(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safet
+     return p;
+ }
+ 
++/// The widest MXFP8 projection loaded so far (its n). cuda_disk.zig's key asks it: TF_FLASHNEXT_PROMPT_MX128 changes a
++/// prompt pass only where a projection that wide or wider is held.
++var mx_widest: usize = 0;
++pub fn mxWidest() usize {
++    return @atomicLoad(usize, &mx_widest, .monotonic);
++}
++
+ /// E4M3 codes and UE8M0 group-32 scales are permuted only; calibration metadata is not applied as another scale.
+ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetensors.Tensor, s: core.safetensors.Tensor) !Projection {
+     if (w.rank != 2 or w.dtype != .f8_e4m3 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0)
+@@ -142,6 +149,7 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
+     p.n = n;
+     p.k = k;
+     p.native = cuda.mxfp8.weight(p.w.ptr, p.s.ptr, n, k);
++    _ = @atomicRmw(usize, &mx_widest, .Max, n, .monotonic);
+     return p;
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
+index afec2edec..09db76493 100644
+--- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
++++ b/zig/src/families/flashnext/cuda_prompt_knobs.zig
+@@ -16,7 +16,9 @@ pub fn sharedMx() bool {
+ }
+ 
+ /// TF_FLASHNEXT_QSA_TC=1: the prompt passes' indexer scores run on bf16 tensor cores (flashnext_qsa_tc.cuh). Same products,
+-/// another add order: a near-tie at the top-512 cut can go the other way. Off by default.
++/// another add order: a near-tie at the top-512 cut can go the other way. Decode and verify rows keep the exact kernels,
++/// so a reply does not depend on the streams beside it; a prompt read again as a prompt (a resumed conversation's earlier
++/// reply) is scored by this kernel where its first reading as decode rows was not. Off by default.
+ pub fn qsaTc() bool {
+     const v = std.c.getenv("TF_FLASHNEXT_QSA_TC") orelse return false;
+     return std.mem.eql(u8, std.mem.span(v), "1");
+-- 
+2.56.0.windows.4
+

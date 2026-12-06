@@ -1,4 +1,4 @@
-From 58bbd21cdc43fecac135617c69c639757b6bf85e Mon Sep 17 00:00:00 2001
+From 76a2610516df47a5a434f29ed2a6452ba978c4ef Mon Sep 17 00:00:00 2001
 From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:37:26 -0800
 Subject: [PATCH 10/23] flashnext cuda: a stitched group whose parts mix MXFP8
@@ -7,9 +7,10 @@ Subject: [PATCH 10/23] flashnext cuda: a stitched group whose parts mix MXFP8
 The loader for local-inference-lab/Qwen4-35B-A3B-NVFP4, whose stitched projection groups hold parts of both formats.
 Written for that recipe as its patch 0018-flashnext-mixed-stitched-mxfp8 and carried here.
 ---
- zig/src/families/flashnext/cuda_config.zig    | 18 ++++++-------
- .../flashnext/cuda_projection_load.zig        | 25 ++++++++++++++++++-
- 2 files changed, 33 insertions(+), 10 deletions(-)
+ zig/src/families/flashnext/cuda_config.zig    | 18 +++++-----
+ .../families/flashnext/cuda_projection.zig    | 34 +++++++++++++++++++
+ .../flashnext/cuda_projection_load.zig        | 25 +++++++++++++-
+ 3 files changed, 67 insertions(+), 10 deletions(-)
 
 diff --git a/zig/src/families/flashnext/cuda_config.zig b/zig/src/families/flashnext/cuda_config.zig
 index 4b5a3aff9..0973c1d90 100644
@@ -60,6 +61,55 @@ index 4b5a3aff9..0973c1d90 100644
  }
  
  test "NVIDIA's NVFP4 layout passes: routed experts NVFP4 with plain scales, every other projection BF16 (unlisted)" {
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index c0b96adb3..c8e180a5e 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -23,6 +23,22 @@ pub const Projection = struct {
+     }
+ };
+ 
++/// One 32-input group of BF16 bits as E4M3 codes and the UE8M0 scale byte 2^(s-127) they share: the smallest power of two
++/// that brings the group's largest magnitude to 448 or below, so no code saturates; a zero group keeps scale one.
++pub fn quantGroup(bits: []const u16, codes: []u8) u8 {
++    var amax: f32 = 0;
++    for (bits) |b| amax = @max(amax, @abs(@as(f32, @bitCast(@as(u32, b) << 16))));
++    if (amax == 0 or !std.math.isFinite(amax)) {
++        for (codes, bits) |*c, b| c.* = core.exlr8.codec.e4m3FromF32(@bitCast(@as(u32, b) << 16));
++        return 127;
++    }
++    const f = std.math.frexp(amax / 448.0);
++    const e: i32 = std.math.clamp(if (f.significand > 0.5) f.exponent else f.exponent - 1, -127, 127);
++    const inv = std.math.ldexp(@as(f32, 1), -e);
++    for (codes, bits) |*c, b| c.* = core.exlr8.codec.e4m3FromF32(@as(f32, @bitCast(@as(u32, b) << 16)) * inv);
++    return @intCast(e + 127);
++}
++
+ /// Repack the checkpoint's BF16 bits without rounding or widening the resident weight.
+ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor) !Projection {
+     if (t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(1) == 0 or t.dim(1) % 64 != 0)
+@@ -69,3 +85,21 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
+     p.native = cuda.mxfp8.weight(p.w.ptr, p.s.ptr, n, k);
+     return p;
+ }
++
++test "MXFP8 groups: no code saturates, a power-of-two group round-trips exactly, zero keeps scale one" {
++    var bits: [32]u16 = undefined;
++    var codes: [32]u8 = undefined;
++    for (&bits, 0..) |*b, i| b.* = @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(i)) - 15.5)) >> 16);
++    const s = quantGroup(&bits, &codes);
++    const scale = std.math.ldexp(@as(f32, 1), @as(i32, s) - 127);
++    for (codes, bits) |c, b| {
++        const x: f32 = @bitCast(@as(u32, b) << 16);
++        const y = core.exlr8.codec.e4m3Value(c) * scale;
++        try std.testing.expect(c & 0x7f != 0x7f and @abs(y - x) <= @abs(x) / 16 + 0x1p-20);
++    }
++    for (&bits, 0..) |*b, i| b.* = @truncate(@as(u32, @bitCast(std.math.ldexp(@as(f32, 1), @as(i32, @intCast(i % 8)) - 30))) >> 16);
++    const p = quantGroup(&bits, &codes);
++    for (codes, bits) |c, b| try std.testing.expectEqual(@as(f32, @bitCast(@as(u32, b) << 16)), core.exlr8.codec.e4m3Value(c) * std.math.ldexp(@as(f32, 1), @as(i32, p) - 127));
++    @memset(&bits, 0);
++    try std.testing.expectEqual(@as(u8, 127), quantGroup(&bits, &codes));
++}
 diff --git a/zig/src/families/flashnext/cuda_projection_load.zig b/zig/src/families/flashnext/cuda_projection_load.zig
 index 3be9dd684..54a1d1522 100644
 --- a/zig/src/families/flashnext/cuda_projection_load.zig

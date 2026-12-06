@@ -1,4 +1,4 @@
-From f42369a2b83bb516f9cc6aab43968d785fea12f8 Mon Sep 17 00:00:00 2001
+From c15bb3e9fece240fd541d2d59402b42d8c42583a Mon Sep 17 00:00:00 2001
 From: Arian Maleki <6453083+amaleki@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:37:27 -0800
 Subject: [PATCH 19/23] flashnext cuda: TF_FLASHNEXT_HEAD_FULL_MXFP8, an MXFP8
@@ -40,10 +40,10 @@ index 06aca8434..cce66e730 100644
      /// --loop: the bridges between the core's passes (cuda_loop.zig); null: every layer once.
      loop: ?*const @import("cuda_loop.zig").Loop = null,
 diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
-index 16c71293a..4d0d2cad8 100644
+index a09b0f13c..7e41ed7b9 100644
 --- a/zig/src/families/flashnext/cuda_projection.zig
 +++ b/zig/src/families/flashnext/cuda_projection.zig
-@@ -33,6 +33,14 @@ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safeten
+@@ -49,6 +49,14 @@ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safeten
  /// checkpoint ships), read by the MXFP8 qmmf kernels at a little over half the bytes; the numerics change.
  pub const Role = enum { body, head };
  
